@@ -420,6 +420,18 @@ def hive_file_writer(request):
     ]
 
 
+def test_direct_api_partitioned_read_synthesizes_and_prunes(
+    ray_start_regular_shared, tmp_path, monkeypatch, hive_file_writer
+):
+    from datetime import date
+    import pyarrow.parquet as pq
+    from pyarrow import orc
+
+    return request.param, {"parquet": pq.write_table, "orc": orc.write_table}[
+        request.param
+    ]
+
+
 def test_direct_api_partitioned_read_synthesizes_and_filters_residual(
     ray_start_regular_shared, tmp_path, monkeypatch, hive_file_writer
 ):
