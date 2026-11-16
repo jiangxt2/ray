@@ -994,6 +994,9 @@ def test_partitioned_mixed_filter_matches_hs2(direct_runtime):
         backend="local",
     ) as (fs, path, table, cursor, factory):
         dataset = _read_direct(table, factory, fs)
+        # Construction samples before filters exist. Removing this root now
+        # proves execution neither lists nor reads the pruned partition.
+        fs.delete_dir(f"{path}/dt=2026-09-01/region=us")
         filtered = dataset.filter(
             expr=(col("dt") >= date(2026, 9, 2)) & (col("id") > 12)
         ).take_all()
