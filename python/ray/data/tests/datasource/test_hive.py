@@ -420,20 +420,9 @@ def hive_file_writer(request):
     ]
 
 
+@pytest.mark.parametrize("merge_schema", [False, True])
 def test_direct_api_partitioned_read_synthesizes_and_prunes(
-    ray_start_regular_shared, tmp_path, monkeypatch, hive_file_writer
-):
-    from datetime import date
-    import pyarrow.parquet as pq
-    from pyarrow import orc
-
-    return request.param, {"parquet": pq.write_table, "orc": orc.write_table}[
-        request.param
-    ]
-
-
-def test_direct_api_partitioned_read_synthesizes_and_filters_residual(
-    ray_start_regular_shared, tmp_path, monkeypatch, hive_file_writer
+    ray_start_regular_shared, tmp_path, monkeypatch, hive_file_writer, merge_schema
 ):
     from datetime import date
 
@@ -470,7 +459,10 @@ def test_direct_api_partitioned_read_synthesizes_and_filters_residual(
     )
 
     dataset = read_hive(
-        "events", connection_factory=lambda: object(), read_mode="direct"
+        "events",
+        connection_factory=lambda: object(),
+        read_mode="direct",
+        merge_schema=merge_schema,
     )
     assert dataset.schema().names == ["id", "dt", "region"]
 
@@ -495,6 +487,13 @@ def test_direct_api_partitioned_read_synthesizes_and_filters_residual(
         row["region"] for row in dataset.select_columns(["region"]).take_all()
     ) == ["u=s", "u=s", "us", "us"]
     assert dataset.select_columns([]).count() == 4
+    limited = (
+        dataset.filter(expr=(col("dt") >= date(2026, 9, 2)) & (col("id") > 2))
+        .select_columns(["region"])
+        .limit(1)
+        .take_all()
+    )
+    assert limited == [{"region": "u=s"}]
 
 
 def test_direct_api_partitioned_table_without_partitions(
