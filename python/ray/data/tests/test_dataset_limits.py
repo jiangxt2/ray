@@ -9,6 +9,7 @@ import ray
 from ray.data.block import BlockMetadata
 from ray.data.context import DataContext
 from ray.data.datasource.datasource import Datasource, ReadTask
+from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa
 from ray.data.tests.conftest import (
     CoreExecutionMetrics,
@@ -188,6 +189,53 @@ def test_per_task_row_limit_basic(ray_start_regular_shared, restore_data_context
     # Verify we get the correct results
     assert len(result) == 50
     assert [row["id"] for row in result] == list(range(50))
+
+
+@pytest.mark.parametrize(
+    "transform,expected_ids,expected_budgets",
+    [
+        pytest.param(lambda ds: ds.limit(3), [0, 1, 2], {3}, id="direct"),
+        pytest.param(
+            lambda ds: ds.filter(lambda row: row["id"] >= 5).limit(3),
+            [5, 6, 7],
+            set(),
+            id="filter_before_limit",
+        ),
+        pytest.param(
+            lambda ds: ds.limit(3).filter(expr=col("id") >= 2),
+            [2],
+            {3},
+            id="filter_after_limit",
+        ),
+        pytest.param(lambda ds: ds.limit(True), [0], set(), id="boolean_limit"),
+    ],
+)
+def test_per_task_row_limit_for_direct_v1_read(
+    ray_start_regular_shared, transform, expected_ids, expected_budgets
+):
+    read_budgets = set()
+
+    class BudgetRecordingDatasource(Datasource):
+        def estimate_inmemory_data_size(self):
+            return None
+
+        def get_read_tasks(
+            self, parallelism, per_task_row_limit=None, data_context=None
+        ):
+            if per_task_row_limit is not None:
+                read_budgets.add(per_task_row_limit)
+            return [
+                ReadTask(
+                    lambda: [pa.table({"id": range(10)})],
+                    BlockMetadata(None, None, None, None),
+                    per_task_row_limit=per_task_row_limit,
+                )
+                for _ in range(parallelism)
+            ]
+
+    ds = ray.data.read_datasource(BudgetRecordingDatasource(), override_num_blocks=2)
+    assert extract_values("id", transform(ds).take_all()) == expected_ids
+    assert read_budgets == expected_budgets
 
 
 def test_per_task_row_limit_with_custom_readtask(ray_start_regular_shared):
