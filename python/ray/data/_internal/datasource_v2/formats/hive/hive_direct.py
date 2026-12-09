@@ -15,6 +15,7 @@ from dataclasses import (
 )
 from threading import Lock
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -23,7 +24,6 @@ from typing import (
     Optional,
     Set,
     Tuple,
-    TYPE_CHECKING,
     Union,
     cast,
 )
@@ -1006,7 +1006,6 @@ class _HivePartitionResolver:
 def _scalar_predicate_result(result) -> bool:
     """Extract a single-row boolean, treating NULL as false like SQL."""
     import numpy as np
-
     import pandas as pd
 
     if isinstance(result, (pa.Array, pa.ChunkedArray)):
