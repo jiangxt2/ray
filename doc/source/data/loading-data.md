@@ -877,9 +877,9 @@ Query reads require an explicit Arrow schema. DataSourceV2 planning needs it on 
 
 In the default `read_mode="hs2"`, non-nullable fields reject null rows. Table reads support scalar boolean values, numbers, strings, binary values, dates, timestamps, and decimals. Hive `TIMESTAMP` maps to `pa.timestamp("us")` without a time zone; `impyla` truncates sub-microsecond precision. Complex types are unsupported in this mode.
 
-Because table reads use `SELECT *`, an unsupported column type prevents reading the whole table. Use `query=` to select supported columns and provide a matching schema.
+In HS2 mode, table schema inference checks every column before Dataset optimization. An unsupported column type prevents planning a table read, even if you later select supported columns. Use `query=` to select supported columns and provide a matching schema.
 
-The scanner doesn't push Ray Data filters, projections, or `Dataset.limit()` into HiveServer2. The `limit` argument applies only to table reads and adds a SQL `LIMIT` clause.
+For table reads, Ray pushes required columns and `Dataset.limit()` into HiveServer2 when the operation order permits. This reduces returned data and Ray processing. It doesn't guarantee less storage scanning. The `limit` argument applies only to table reads and adds a SQL `LIMIT` clause. Dataset filters run in Ray and prevent a later limit from moving ahead of them. Ray sends query SQL unchanged. For projections containing special column names, Ray reads all columns and selects the requested columns locally.
 
 Pass a zero-argument `connection_factory` that Ray can serialize and that returns a new connection from `impala.dbapi.connect()` on each call. Ray calls the factory on the driver for table metadata and on the read worker for data. Query reads with an explicit schema only call it on the read worker. Ray closes each returned connection. Install the factory's dependencies and make its credentials and certificate files available wherever it runs.
 
@@ -913,6 +913,7 @@ def create_connection():
 dataset = ray.data.read_hive(
     "analytics.events", connection_factory=create_connection, user="reader"
 )
+reduced_dataset = dataset.select_columns(["name"]).limit(20)
 query_dataset = ray.data.read_hive(
     query="SELECT * FROM analytics.events",
     schema=pa.schema(
@@ -936,7 +937,7 @@ aliased_query_dataset = ray.data.read_hive(
 )
 ```
 
-The example uses the binary HiveServer2 protocol. Each read runs at most one data query in one Ray task. With the default error tolerance, a read error or worker loss fails that Dataset execution. `read_hive` preserves `DataContext.max_errored_blocks`. If you allow block errors, execution can skip failed output and return an incomplete result. The HiveServer2 reader ignores `override_num_blocks` with a warning to preserve streaming. Output blocks follow Ray's normal block-sizing policy. This parameter doesn't parallelize the HiveServer2 query. Ray doesn't retry failed reads. Each Dataset execution starts a new query, except for a table read with `limit=0`, which skips the data query. Pass only trusted, row-producing SQL.
+The example uses the binary HiveServer2 protocol. Each read runs at most one data query in one Ray task. With the default error tolerance, a read error or worker loss fails that Dataset execution. `read_hive` preserves `DataContext.max_errored_blocks`. If you allow block errors, execution can skip failed output and return an incomplete result. The HiveServer2 reader ignores `override_num_blocks` with a warning to preserve streaming. Output blocks follow Ray's normal block-sizing policy. This parameter doesn't parallelize the HiveServer2 query. Ray doesn't retry failed reads. Pass only trusted, row-producing SQL.
 
 :::{note}
 The reader attempts to cancel the HiveServer2 operation and close its cursor and connection when reading ends. Closing a Dataset iterator can force Ray to stop the read worker before Python cleanup runs. Immediate operation cancellation or explicit connection cleanup isn't guaranteed.
@@ -947,7 +948,9 @@ Compared with {func}`~ray.data.read_sql`, the default HS2 mode fetches results i
 (native-hive-file-reads)=
 #### Native Hive file reads
 
-Use `read_mode="direct"` to read supported Parquet or ORC Hive tables without partitions using native Ray Data readers. Both managed and external tables are eligible. The driver gets metadata through HiveServer2. Workers read storage directly. Queries, partitions, transactional tables, custom SerDes, and Iceberg/Delta/Hudi tables aren't supported.
+Use `read_mode="direct"` to read supported Parquet or ORC Hive tables with native Ray Data readers. Both managed and external tables are eligible. The driver gets metadata through HiveServer2. Workers read storage directly. Queries, transactional tables, custom SerDes, and Iceberg/Delta/Hudi tables aren't supported.
+
+For partitioned tables, the driver resolves every registered partition and its actual location through HiveServer2, including multiple keys, escaped values, and custom locations. Only registered locations are listed; duplicate or overlapping locations are rejected. Workers append declared typed partition columns after the data columns. The default-partition marker stays literal for string keys, becomes `TRUE` for the standard BOOLEAN marker, follows `true` or `false` for custom BOOLEAN markers, and becomes `NULL` for other key types, matching the supported HiveServer2 profile. Construction performs a full partition metadata lookup, and partition-column filters apply after the read in this implementation.
 
 Driver and workers need independent storage access. Pass a configured PyArrow `filesystem` when needed. See {func}`~ray.data.read_hive` for client requirements, column mapping, type compatibility, and schema-checking costs.
 
@@ -1052,30 +1055,27 @@ To read from Snowflake, install the [Snowflake Connector for Python](https://doc
 pip install snowflake-connector-python
 ```
 
-Then, define your connection logic and query the database.
+Then, call {func}`~ray.data.read_snowflake` with your query and the arguments for `snowflake.connector.connect`. Ray runs the query once and downloads the result in parallel.
 
 ```python
-import snowflake.connector
-
 import ray
 
-def create_connection():
-    return snowflake.connector.connect(
-        user=...,
-        password=...,
-        account="ZZKXUVH-IPB52023",
-        database="example",
-    )
+connection_parameters = dict(
+    user=...,
+    password=...,
+    account="ZZKXUVH-IPB52023",
+    database="example",
+)
 
 # Get all movies
-dataset = ray.data.read_sql("SELECT * FROM movie", create_connection)
+dataset = ray.data.read_snowflake("SELECT * FROM movie", connection_parameters)
 # Get movies after the year 1980
-dataset = ray.data.read_sql(
-    "SELECT title, score FROM movie WHERE year >= 1980", create_connection
+dataset = ray.data.read_snowflake(
+    "SELECT title, score FROM movie WHERE year >= 1980", connection_parameters
 )
 # Get the number of movies per year
-dataset = ray.data.read_sql(
-    "SELECT year, COUNT(*) FROM movie GROUP BY year", create_connection
+dataset = ray.data.read_snowflake(
+    "SELECT year, COUNT(*) FROM movie GROUP BY year", connection_parameters
 )
 ```
 
