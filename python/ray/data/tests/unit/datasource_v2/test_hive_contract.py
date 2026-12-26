@@ -24,6 +24,7 @@ def test_table_and_query_modes():
         "events",
     )
 
+    assert HiveReadSpec(connection_factory, query="SELECT 1").schema is None
     schema = pa.schema([("id", pa.int64())])
     query = HiveReadSpec(
         connection_factory, query="SELECT id FROM events", schema=schema
@@ -46,7 +47,8 @@ def test_table_and_query_modes():
         ({"table": "events", "schema": pa.schema([("id", pa.int64())])}, "schema"),
         ({"table": "events", "limit": -1}, "limit"),
         ({"table": "events", "limit": True}, "limit"),
-        ({"query": "SELECT 1"}, "pyarrow.Schema"),
+        ({"query": "SELECT 1", "schema": []}, "pyarrow.Schema"),
+        ({"query": "SELECT 1", "limit": 1}, "only supported for table"),
         ({"query": "  ", "schema": pa.schema([("id", pa.int64())])}, "query"),
         ({"query": "SELECT 1", "schema": pa.schema([])}, "pyarrow.Schema"),
         (

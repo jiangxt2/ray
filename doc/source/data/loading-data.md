@@ -869,19 +869,22 @@ Ray Data reads from databases such as MySQL, PostgreSQL, MongoDB, and BigQuery.
 
 Install `impyla` on the driver and Ray workers, then call {func}`~ray.data.read_hive`
 with a table name. Table reads infer their Arrow schema from HiveServer2 metadata.
-For a trusted, row-producing SQL query, pass `query` and an explicit `pyarrow.Schema`; the query is sent to HiveServer2 as given. Result columns must match the schema in count and order; names match case-insensitively, and types must use a supported Arrow mapping. Hive may prefix `SELECT *` result labels with the table name or alias. Use those labels in the schema or alias columns in your query.
+
+Pass a trusted SQL query that returns rows with `query`. The worker infers nullable Arrow fields from the same query's result metadata, even if the result has zero rows. Hive may prefix `SELECT *` labels with the table name or alias. Use SQL aliases to give columns distinct, nonempty names.
+
+To specify the output schema, pass a `pyarrow.Schema`. Ray checks the column count, order, names (ignoring case), and types against the query result and keeps your field names.
 
 :::{note}
-Query reads require an explicit Arrow schema. DataSourceV2 planning needs it on the driver before the read worker executes the query. See [issue #66840](https://github.com/ray-project/ray/issues/66840) for optional schema inference from the same query execution.
+When the schema is unknown, `ds.schema()` runs the query. A later read of `ds` can run it again. Use `ds.schema(fetch_if_missing=False)` to check without executing, or keep the dataset returned by `ds.materialize()` to reuse the results.
 :::
 
 In the default `read_mode="hs2"`, non-nullable fields reject null rows. Table reads support scalar boolean values, numbers, strings, binary values, dates, timestamps, and decimals. Hive `TIMESTAMP` maps to `pa.timestamp("us")` without a time zone; `impyla` truncates sub-microsecond precision. Complex types are unsupported in this mode.
 
-In HS2 mode, table schema inference checks every column before Dataset optimization. An unsupported column type prevents planning a table read, even if you later select supported columns. Use `query=` to select supported columns and provide a matching schema.
+In HS2 mode, table schema inference checks every column before Dataset optimization. An unsupported column type prevents planning a table read, even if you later select supported columns. Use `query=` to select only supported columns.
 
 For table reads, Ray pushes required columns, supported filters, and `Dataset.limit()` into HiveServer2 when the operation order permits. Ray can push down individual conditions joined by a top-level `AND` and evaluates the remaining conditions in Ray before any later limit. Pushdown reduces returned data and Ray processing. It doesn't guarantee less storage scanning. The `limit` argument applies only to table reads and adds a SQL `LIMIT` clause. Ray sends query SQL unchanged. For projections containing special column names, Ray reads all columns and selects the requested columns locally.
 
-Pass a zero-argument `connection_factory` that Ray can serialize and that returns a new connection from `impala.dbapi.connect()` on each call. Ray calls the factory on the driver for table metadata and on the read worker for data. Query reads with an explicit schema only call it on the read worker. Ray closes each returned connection. Install the factory's dependencies and make its credentials and certificate files available wherever it runs.
+Pass a zero-argument `connection_factory` that Ray can serialize and that returns a new connection from `impala.dbapi.connect()` on each call. Ray calls the factory on the driver for table metadata and on the read worker for data. Query reads call it only on the read worker. Ray closes each returned connection. Install the factory's dependencies and make its credentials and certificate files available wherever it runs.
 
 Configure authentication, transport, TLS certificate verification, and client retries in the factory. Choose `auth_mechanism` explicitly when calling `impala.dbapi.connect()`. Use `NOSASL` only with a HiveServer2 configured for `NOSASL`. Hive server mode `NONE` uses `PLAIN`, a Simple Authentication and Security Layer (SASL) mechanism. Use a non-sensitive placeholder password because that server mode doesn't check it. `PLAIN` doesn't encrypt the password without TLS. For TLS connections, set `verify_cert=True` or provide a trusted `ca_cert`. For `GSSAPI`, install `impyla[kerberos]`, set `kerberos_service_name="hive"`, and configure authentication credentials on the driver and read worker.
 
@@ -923,21 +926,18 @@ query_dataset = ray.data.read_hive(
     user="reader",
 )
 
-# Use explicit SQL aliases to choose unqualified result labels.
+# Infer the schema from the aliased result columns.
 aliased_query_dataset = ray.data.read_hive(
     query=(
         "SELECT id AS event_id, name AS event_name "
         "FROM analytics.events"
-    ),
-    schema=pa.schema(
-        [("event_id", pa.int64()), ("event_name", pa.string())]
     ),
     connection_factory=create_connection,
     user="reader",
 )
 ```
 
-The example uses the binary HiveServer2 protocol. Each read runs at most one data query in one Ray task. With the default error tolerance, a read error or worker loss fails that Dataset execution. `read_hive` preserves `DataContext.max_errored_blocks`. If you allow block errors, execution can skip failed output and return an incomplete result. The HiveServer2 reader ignores `override_num_blocks` with a warning to preserve streaming. Output blocks follow Ray's normal block-sizing policy. This parameter doesn't parallelize the HiveServer2 query. Ray doesn't retry failed reads. Pass only trusted, row-producing SQL.
+The example uses the binary HiveServer2 protocol. One Ray task streams the results of a single query. By default, a read error or worker loss fails that Dataset execution. Enabling map retries can repeat the query. `read_hive` preserves `DataContext.max_errored_blocks`. If you allow block errors, execution can skip failed output and return an incomplete result. The HiveServer2 reader ignores `override_num_blocks` with a warning to preserve streaming. Output blocks follow Ray's normal block-sizing policy. This parameter doesn't parallelize the HiveServer2 query.
 
 :::{note}
 The reader attempts to cancel the HiveServer2 operation and close its cursor and connection when reading ends. Closing a Dataset iterator can force Ray to stop the read worker before Python cleanup runs. Immediate operation cancellation or explicit connection cleanup isn't guaranteed.

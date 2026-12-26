@@ -167,6 +167,25 @@ def _result_arrow_type(column) -> pa.DataType:
         raise ValueError("HiveServer2 result has an unsupported column type") from exc
 
 
+def _infer_query_schema(description) -> pa.Schema:
+    """Resolve output fields from the current operation before fetching rows."""
+    if not description:
+        raise ValueError("HiveServer2 statement did not return a result set")
+    fields = []
+    seen = set()
+    for column in description:
+        name = column[0] if column else None
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("HiveServer2 column name is missing. Use a SQL alias.")
+        if name.casefold() in seen:
+            raise ValueError(
+                "HiveServer2 returned duplicate column names. Use unique SQL aliases."
+            )
+        seen.add(name.casefold())
+        fields.append(pa.field(name, _result_arrow_type(column)))
+    return pa.schema(fields)
+
+
 def _check_result_schema(
     description, schema: pa.Schema, table_name: Optional[str] = None
 ) -> None:
@@ -217,15 +236,16 @@ def _to_arrow(rows, schema: pa.Schema) -> pa.Table:
 
 def read_hs2_batches(
     spec: HiveReadSpec,
-    schema: pa.Schema,
+    schema: Optional[pa.Schema],
     *,
     statement: Optional[str] = None,
     limit: Optional[int] = None,
     empty_projection: bool = False,
     source_schema: Optional[pa.Schema] = None,
 ) -> Iterator[pa.Table]:
-    """Execute one statement and yield bounded Arrow batches."""
+    """Execute one statement and infer any missing query schema from its cursor."""
     if spec.limit == 0 or limit == 0:
+        assert schema is not None  # Only table reads accept a pushed limit.
         yield pa.Table.from_batches([], schema=schema)
         return
 
@@ -238,23 +258,29 @@ def read_hs2_batches(
             description = cursor.description
         except Exception as exc:
             raise RuntimeError("HiveServer2 read failed") from exc
-        table_identifier = spec.table_identifier
-        table_name = table_identifier[1] if table_identifier is not None else None
-        result_schema = (
-            pa.schema([(_EMPTY_PROJECTION_COLUMN, pa.int32())])
-            if empty_projection
-            else source_schema
-            if source_schema is not None
-            else schema
-        )
-        _check_result_schema(description, result_schema, table_name)
+        if schema is None:
+            schema = result_schema = _infer_query_schema(description)
+        else:
+            table_identifier = spec.table_identifier
+            table_name = table_identifier[1] if table_identifier is not None else None
+            result_schema = schema
+            if empty_projection:
+                result_schema = pa.schema([(_EMPTY_PROJECTION_COLUMN, pa.int32())])
+            elif source_schema is not None:
+                result_schema = source_schema
+            _check_result_schema(description, result_schema, table_name)
+
+        has_rows = False
         while True:
             try:
                 rows = cursor.fetchmany(_FETCH_ROWS)
             except Exception as exc:
                 raise RuntimeError("HiveServer2 read failed") from exc
             if not rows:
-                break
+                if not has_rows and spec.query is not None:
+                    yield pa.Table.from_batches([], schema=schema)
+                return
+            has_rows = True
             table = _to_arrow(rows, result_schema)
             if source_schema is not None:
                 table = table.select(schema.names)

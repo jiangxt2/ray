@@ -120,14 +120,24 @@ def test_indexer_honors_excluded_read_units_without_hive_io(monkeypatch, exclude
     assert [(info.path, info.size) for info in infos] == [("hive://read", 0)]
 
 
-def test_query_schema_does_not_request_table_metadata(monkeypatch):
-    monkeypatch.setattr(
-        hive_datasource_v2,
-        "infer_table_metadata",
-        lambda _: pytest.fail("Query reads must use their explicit schema"),
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(None, id="deferred"),
+        pytest.param(pa.schema([("id", pa.int64())]), id="explicit"),
+    ],
+)
+def test_query_schema_does_not_request_table_metadata(schema):
+    def unexpected_connection():
+        pytest.fail("Query planning must not connect to HiveServer2")
+
+    source = HiveDatasourceV2(
+        HiveReadSpec(
+            unexpected_connection, query="SELECT id FROM events", schema=schema
+        )
     )
-    spec = _query_spec()
-    assert HiveDatasourceV2(spec).infer_schema(None) == spec.schema
+    scanner = source.create_scanner(source.infer_schema(None))
+    assert cloudpickle.loads(cloudpickle.dumps(scanner)).read_schema() == schema
 
 
 def test_table_schema_uses_hive_metadata(monkeypatch):

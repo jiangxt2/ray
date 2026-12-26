@@ -1,5 +1,6 @@
 """Tests for the public HiveServer2 read API."""
 
+import os
 import sys
 from types import SimpleNamespace
 from typing import Any, Callable, cast
@@ -39,6 +40,114 @@ def hive_source(ray_start_regular_shared, tmp_path):
 
     factory = partial(lambda password: _Connection(Cursor()), "synthetic_password")
     return read_hive("analytics.events", connection_factory=factory), trace, factory
+
+
+@pytest.fixture
+def hive_query(ray_start_regular_shared, tmp_path):
+    from ray.data.tests.unit.datasource_v2.test_hive_hs2 import _Connection, _Cursor
+
+    trace = tmp_path / "queries"
+    driver = os.getpid()
+
+    def query(rows, *, error=None, **options):
+        class Cursor(_Cursor):
+            def execute(self, statement):
+                with trace.open("a") as log:
+                    log.write(statement + "\n")
+
+            def fetchmany(self, size):
+                if error:
+                    raise RuntimeError(error)
+                return super().fetchmany(size)
+
+        def connect():
+            assert os.getpid() != driver
+            return _Connection(Cursor([rows]))
+
+        return read_hive(
+            query="SELECT id, name FROM events", connection_factory=connect, **options
+        )
+
+    return query, trace
+
+
+def test_query_schema_fetch_runs_once_before_a_separate_read(hive_query):
+    query, trace = hive_query
+    ds = query([])
+    assert ds.schema(fetch_if_missing=False) is None
+    assert ds.columns(fetch_if_missing=False) is None
+    assert not trace.exists()
+
+    assert ds.schema().base_schema == pa.schema(
+        [("id", pa.int64()), ("name", pa.string())]
+    )
+    assert trace.read_text().splitlines() == ["SELECT id, name FROM events"]
+    assert ds.take_all() == []
+    assert trace.read_text().splitlines() == ["SELECT id, name FROM events"] * 2
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(None, id="inferred"),
+        pytest.param(
+            pa.schema(
+                [
+                    pa.field(
+                        "ID", pa.int64(), nullable=False, metadata={b"key": b"id"}
+                    ),
+                    pa.field("name", pa.string()),
+                ],
+                metadata={b"source": b"events"},
+            ),
+            id="explicit",
+        ),
+    ],
+)
+def test_empty_query_preserves_schema_after_materialization(hive_query, schema):
+    query, trace = hive_query
+    ds = query([], schema=schema)
+    expected = (
+        schema
+        if schema is not None
+        else pa.schema([("id", pa.int64()), ("name", pa.string())])
+    )
+    result = ds.materialize()
+    assert result.schema(fetch_if_missing=False).base_schema.equals(
+        expected, check_metadata=True
+    )
+    assert result.count() == 0
+    assert result.take_all() == []
+    assert trace.read_text().splitlines() == ["SELECT id, name FROM events"]
+
+
+def test_query_keeps_sql_unchanged_through_optimization(hive_query):
+    query, trace = hive_query
+    ds = query([(1, "a"), (2, "b"), (3, "b")])
+    result = ds.filter(expr=col("id") > 1).select_columns(["name"]).limit(1)
+    assert result.take_all() == [{"name": "b"}]
+    assert trace.read_text().splitlines() == ["SELECT id, name FROM events"]
+    assert ds.count() == 3
+    assert trace.read_text().splitlines() == ["SELECT id, name FROM events"] * 2
+
+
+@pytest.mark.parametrize(
+    "retries", [pytest.param(0, id="default"), pytest.param(1, id="map_retry")]
+)
+def test_query_inference_does_not_add_attempts_on_failure(
+    hive_query, restore_data_context, retries
+):
+    query, trace = hive_query
+    error = "injected fetch failure"
+    restore_data_context.max_map_retries = retries
+    restore_data_context.retried_map_errors = [error] if retries else False
+    for schema in (pa.schema([("id", pa.int64()), ("name", pa.string())]), None):
+        trace.write_text("")
+        with pytest.raises(Exception, match="HiveServer2 read failed"):
+            query([], schema=schema, error=error).take_all()
+        assert trace.read_text().splitlines() == ["SELECT id, name FROM events"] * (
+            1 + retries
+        )
 
 
 def test_table_projection_through_public_api(hive_source):
@@ -203,6 +312,9 @@ def test_public_api_rejects_replaced_connection_keywords(keyword):
         ({"merge_schema": "true"}, TypeError),
         ({"merge_schema": True}, ValueError),
         ({"filesystem": object()}, ValueError),
+        pytest.param(
+            {"read_mode": "direct", "query": "SELECT 1"}, ValueError, id="direct_query"
+        ),
         (
             {"read_mode": "direct", "schema": pa.schema([("id", pa.int64())])},
             ValueError,

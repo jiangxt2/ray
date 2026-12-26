@@ -94,10 +94,24 @@ def _worker_stopped(pid: int) -> bool:
         return True
 
 
-@pytest.mark.parametrize("termination", ["complete", "dataset_limit", "iterator_close"])
-@pytest.mark.parametrize("block_count", [None, 4])
+@pytest.mark.parametrize(
+    "termination,block_count,schema",
+    [
+        pytest.param(
+            mode, blocks, pa.schema([("id", pa.int64())]), id=f"{mode}-{blocks}"
+        )
+        for blocks in (None, 4)
+        for mode in ("complete", "dataset_limit", "iterator_close")
+    ]
+    + [pytest.param("iterator_close", None, None, id="inferred_iterator_close")],
+)
 def test_hive_dataset_cleanup(
-    tmp_path: Path, termination: str, block_count: int | None, restore_data_context
+    tmp_path: Path,
+    termination: str,
+    schema,
+    block_count: int | None,
+    restore_data_context,
+    shutdown_only,
 ):
     def connection_factory():
         from impala.dbapi import connect
@@ -132,7 +146,7 @@ def test_hive_dataset_cleanup(
         context.target_max_block_size = 1
         dataset = ray.data.read_hive(
             query="SELECT id",
-            schema=pa.schema([("id", pa.int64())]),
+            schema=schema,
             connection_factory=connection_factory,
             override_num_blocks=block_count,
         )
@@ -198,12 +212,9 @@ def test_hive_dataset_cleanup(
         assert all(pid != psutil.Process().pid for _, pid in records)
         print(f"Hive lifecycle {termination}: {records}")
     finally:
-        try:
-            release_file.touch()
-            if iterator is not None:
-                iterator.close()
-        finally:
-            ray.shutdown()
+        release_file.touch()
+        if iterator is not None:
+            iterator.close()
 
 
 if __name__ == "__main__":

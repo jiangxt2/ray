@@ -75,7 +75,7 @@ class _HiveIndexer(FileIndexer):
 
 
 class _HiveReader(Reader[FileManifest]):
-    def __init__(self, spec: HiveReadSpec, schema: pa.Schema, **options):
+    def __init__(self, spec: HiveReadSpec, schema: Optional[pa.Schema], **options):
         self._spec = spec
         self._schema = schema
         self._options = options
@@ -89,15 +89,14 @@ class _HiveReader(Reader[FileManifest]):
 class _HiveScanner(Scanner[FileManifest]):
     """Read caller-supplied SQL without advertising SQL rewrite capabilities."""
 
-    def __init__(self, spec: HiveReadSpec, schema: pa.Schema):
+    def __init__(self, spec: HiveReadSpec):
         self._spec = spec
-        self._schema = schema
 
-    def read_schema(self) -> pa.Schema:
-        return self._schema
+    def read_schema(self) -> Optional[pa.Schema]:
+        return self._spec.schema
 
     def create_reader(self) -> _HiveReader:
-        return _HiveReader(self._spec, self._schema)
+        return _HiveReader(self._spec, self._spec.schema)
 
 
 class _ProtectedHiveReadSpec:
@@ -242,8 +241,10 @@ class HiveDatasourceV2(DataSourceWithMetadata[FileManifest]):
         return None
 
     def infer_schema(self, sample: Optional[FileManifest]) -> pa.Schema:
-        if self._spec.schema is not None:
-            return self._spec.schema
+        if self._spec.query is not None:
+            # No source fields are known until HS2 executes the query. The
+            # scanner reports None for the output schema in that case.
+            return self._spec.schema if self._spec.schema is not None else pa.schema([])
         schema, self._string_columns = infer_table_metadata(self._spec)
         return schema
 
@@ -252,4 +253,4 @@ class HiveDatasourceV2(DataSourceWithMetadata[FileManifest]):
             return _HiveTableScanner(
                 _ProtectedHiveReadSpec(self._spec), schema, self._string_columns
             )
-        return _HiveScanner(self._spec, schema)
+        return _HiveScanner(self._spec)

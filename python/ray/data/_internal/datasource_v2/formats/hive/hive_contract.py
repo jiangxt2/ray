@@ -73,12 +73,13 @@ class HiveReadSpec:
                 or "\0" in self.query
             ):
                 raise ValueError("query must be a non-empty SQL string")
-            if not isinstance(self.schema, pa.Schema) or len(self.schema) == 0:
-                raise ValueError("query reads require a non-empty pyarrow.Schema")
-            if len({name.casefold() for name in self.schema.names}) != len(
-                self.schema.names
-            ):
-                raise ValueError("query schema must have unique column names")
+            if self.schema is not None:
+                if not isinstance(self.schema, pa.Schema) or len(self.schema) == 0:
+                    raise ValueError("schema must be a non-empty pyarrow.Schema")
+                if len({name.casefold() for name in self.schema.names}) != len(
+                    self.schema
+                ):
+                    raise ValueError("query schema must have unique column names")
             if self.limit is not None:
                 raise ValueError("limit is only supported for table reads")
 

@@ -378,6 +378,43 @@ def test_hive_timestamps_over_real_hs2():
             ray.shutdown()
 
 
+def test_query_schema_from_one_hs2_execution(ray_start_regular_shared, tmp_path):
+    trace = tmp_path / "queries"
+    factory = _traced_factory(_connection_options(), trace)
+    sql = (
+        "SELECT COUNT(*) AS n, CAST(SUM(v) AS DECIMAL(17,3)) AS total, "
+        "CAST(NULL AS STRING) AS note FROM (SELECT 12 AS v) src"
+    )
+    ds = ray.data.read_hive(query=sql, connection_factory=factory)
+    assert ds.schema(fetch_if_missing=False) is None
+    assert not trace.exists()
+    result = ds.materialize()
+    assert result.schema().base_schema == pa.schema(
+        [("n", pa.int64()), ("total", pa.decimal128(17, 3)), ("note", pa.string())]
+    )
+    assert result.take_all() == [{"n": 1, "total": Decimal("12.000"), "note": None}]
+    assert trace.read_text().splitlines() == [sql]
+
+    empty_sql = (
+        "SELECT CAST(v AS BIGINT) AS event_id FROM (SELECT 1 AS v) src WHERE v = 0"
+    )
+    empty = ray.data.read_hive(
+        query=empty_sql, connection_factory=factory
+    ).materialize()
+    assert empty.count() == 0
+    assert empty.schema().base_schema == pa.schema([("event_id", pa.int64())])
+    assert trace.read_text().splitlines() == [sql, empty_sql]
+
+    # Even with no rows to convert, the result type must match the supplied schema.
+    with pytest.raises(Exception, match="result types do not match"):
+        ray.data.read_hive(
+            query=empty_sql,
+            schema=pa.schema([("event_id", pa.string())]),
+            connection_factory=factory,
+        ).take_all()
+    assert trace.read_text().splitlines() == [sql, empty_sql, empty_sql]
+
+
 def test_hive_tls_rejects_untrusted_or_mismatched_server():
     """TLS negative tests against a real HiveServer2.
 

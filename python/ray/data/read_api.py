@@ -4687,19 +4687,19 @@ def read_hive(
 
     .. note::
 
-        Query reads require an explicit Arrow schema. DataSourceV2 planning
-        needs it on the driver before the read worker executes the query.
-        See `issue #66840 <https://github.com/ray-project/ray/issues/66840>`_
-        for optional schema inference from the same query execution.
+        If you omit ``schema`` for a query, the worker infers it from the
+        result metadata before fetching rows, even for an empty result.
+        Calling ``ds.schema()`` when the schema is unknown executes the query.
+        A subsequent read can run it again. To reuse the same results, call
+        ``materialized = ds.materialize()`` and read from ``materialized``.
+
         In HS2 mode, table schema inference checks every column before Dataset
         optimization. If a table has unsupported column types, use ``query``
-        to select supported columns and provide a matching schema, even when
-        you need only a subset of the table columns.
+        to select only the supported columns.
 
-        In ``read_mode="hs2"``, each Dataset execution runs at most one
-        HiveServer2 data query in one Ray task. Ray doesn't retry failed
-        HS2 reads. With the default error
-        tolerance, a read error or worker loss fails that Dataset execution.
+        In ``read_mode="hs2"``, one Ray task streams the results of a single
+        HiveServer2 query. By default, a read error or worker loss fails
+        that Dataset execution. Enabling map retries can repeat the query.
         This API preserves ``DataContext.max_errored_blocks``. If you allow
         block errors, execution can skip failed output and return an
         incomplete result. For table reads, Ray pushes required columns and
@@ -4775,14 +4775,11 @@ def read_hive(
         ...     ),
         ...     connection_factory=create_connection,
         ... )
-        >>> # Use explicit SQL aliases to choose unqualified result labels.
+        >>> # Infer the schema from the aliased result columns.
         >>> aliased_query_ds = ray.data.read_hive(
         ...     query=(
         ...         "SELECT id AS event_id, name AS event_name "
         ...         "FROM analytics.events"
-        ...     ),
-        ...     schema=pa.schema(
-        ...         [("event_id", pa.int64()), ("event_name", pa.string())]
         ...     ),
         ...     connection_factory=create_connection,
         ... )
@@ -4793,8 +4790,8 @@ def read_hive(
         connection_factory: A serializable function that takes no arguments and
             returns a new Impyla HiveServer2 connection on each call. In HS2
             mode, Ray calls it on the driver for table metadata and on the read
-            worker for data. Query reads with an explicit schema only call it
-            on the read worker. In direct mode, Ray calls it only on the driver
+            worker for data. Query reads call it only on the read worker.
+            In direct mode, Ray calls it only on the driver
             for table metadata; workers read the filesystem directly.
             Ray closes each returned connection. Configure authentication, TLS
             verification, and client retries in the factory. Read credentials
@@ -4804,12 +4801,13 @@ def read_hive(
         query: A trusted, row-producing SQL query. Specify exactly one of
             ``table`` and ``query``. The query is sent to HiveServer2 as given
             and must return a result set.
-        schema: The Arrow schema for a query read. Column names must match the
-            HiveServer2 result labels, case-insensitively and in order. Hive may
-            prefix ``SELECT *`` result labels with the table name or alias. Use
-            those labels in the schema or alias the columns in your query. Table
-            reads infer their schema from HiveServer2 metadata; ``schema`` is
-            only supported for query reads. Field types must use a supported
+        schema: Optional output Arrow schema for ``query`` only. By default,
+            Ray uses the result labels and types from HiveServer2 and marks
+            fields as nullable. Use SQL aliases for blank or duplicate labels.
+            Hive may prefix ``SELECT *`` labels with a table name or alias.
+            If you supply a schema, its column count, order, names (ignoring
+            case), and types must match the result. Ray keeps your field names
+            and rejects nulls in non-nullable fields. Types must use a supported
             Arrow mapping. Hive ``TIMESTAMP`` maps to ``pa.timestamp("us")``
             without a time zone; sub-microsecond precision is truncated.
         user: The HiveServer2 session user or proxy user passed to

@@ -2,6 +2,7 @@
 
 import sys
 from datetime import datetime
+from decimal import Decimal
 from typing import Generator, List, Optional, Sequence, Tuple, cast
 
 import pyarrow as pa
@@ -14,7 +15,9 @@ from ray.data._internal.datasource_v2.formats.hive.hive_contract import (
 
 
 class _Cursor:
-    description = [
+    description: List[
+        Tuple[str, str, None, None, Optional[int], Optional[int], None]
+    ] = [
         ("id", "BIGINT", None, None, None, None, None),
         ("name", "STRING", None, None, None, None, None),
     ]
@@ -61,9 +64,10 @@ def _create_connection():
     return _Connection(_Cursor())
 
 
-def _query_spec(schema=None, connection_factory=_create_connection):
-    if schema is None:
-        schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
+def _query_spec(
+    schema=pa.schema([("id", pa.int64()), ("name", pa.string())]),
+    connection_factory=_create_connection,
+):
     return HiveReadSpec(
         connection_factory,
         user="reader",
@@ -461,6 +465,60 @@ def test_one_statement_yields_bounded_batches_and_closes():
     assert connection.cursor_user == "reader"
 
 
+def test_query_infers_types_before_all_null_batch():
+    stamp = datetime(2024, 1, 2, 3, 4, 5, 123456)
+    rows = [(None, None), (Decimal("12.300"), stamp)]
+    cursor = _Cursor([[row] for row in rows])
+    cursor.description = [
+        ("Total", "DECIMAL", None, None, 17, 3, None),
+        ("events.ts", "TIMESTAMP", None, None, None, None, None),
+    ]
+    connection = _Connection(cursor)
+    spec = HiveReadSpec(
+        lambda: connection, query="SELECT amount AS Total, ts FROM events"
+    )
+    schema = pa.schema(
+        [("Total", pa.decimal128(17, 3)), ("events.ts", pa.timestamp("us"))]
+    )
+
+    batches = list(hive_hs2.read_hs2_batches(spec, spec.schema))
+
+    assert cursor.statements == [spec.query]
+    assert [batch.schema for batch in batches] == [schema, schema]
+    assert [batch.to_pylist() for batch in batches] == [
+        [{"Total": amount, "events.ts": ts}] for amount, ts in rows
+    ]
+    assert cursor.cancelled and cursor.closed and connection.closed
+
+
+@pytest.mark.parametrize(
+    "description, error",
+    [
+        pytest.param(None, "did not return a result set", id="no_result"),
+        pytest.param([], "did not return a result set", id="no_columns"),
+        pytest.param([(" ", "INT")], "SQL alias", id="blank"),
+        pytest.param([(None, "INT")], "SQL alias", id="missing"),
+        pytest.param([("id", "INT"), ("ID", "INT")], "duplicate", id="duplicate"),
+        pytest.param(
+            [("v", "DECIMAL", None, None, None, 2, None)], "unsupported", id="precision"
+        ),
+        pytest.param([("v", "ARRAY")], "unsupported", id="complex"),
+    ],
+)
+def test_invalid_query_metadata_fails_before_fetch(description, error):
+    cursor = _Cursor([[(1,)]])
+    cursor.description = description
+    connection = _Connection(cursor)
+    spec = _query_spec(None, lambda: connection)
+
+    with pytest.raises(ValueError, match=error):
+        list(hive_hs2.read_hs2_batches(spec, spec.schema))
+
+    assert cursor.statements == [spec.query]
+    assert cursor.batches == [[(1,)]]
+    assert cursor.cancelled and cursor.closed and connection.closed
+
+
 def test_table_limit_zero_skips_connection():
     def connection_factory():
         pytest.fail("zero limit must not connect")
@@ -479,16 +537,24 @@ def test_table_statement_uses_validated_identifiers_and_limit():
     assert hive_hs2._statement(spec) == "SELECT * FROM `analytics`.`events` LIMIT 3"
 
 
-def test_result_schema_mismatch_closes_without_fetch():
-    cursor = _Cursor()
+@pytest.mark.parametrize(
+    "labels",
+    [
+        pytest.param(["different", "name"], id="name"),
+        pytest.param(["id"], id="count"),
+        pytest.param(["name", "id"], id="order"),
+    ],
+)
+def test_result_schema_mismatch_closes_without_fetch(labels):
+    cursor = _Cursor([[(1, "a")]])
     cursor.description = [
-        ("different", "BIGINT", None, None, None, None, None),
-        ("name", "STRING", None, None, None, None, None),
+        (name, *column[1:]) for name, column in zip(labels, cursor.description)
     ]
     connection = _Connection(cursor)
     spec = _query_spec(connection_factory=lambda: connection)
-    with pytest.raises(ValueError, match="do not match"):
+    with pytest.raises(ValueError, match="result columns do not match"):
         list(hive_hs2.read_hs2_batches(spec, spec.schema))
+    assert cursor.batches == [[(1, "a")]]
     assert cursor.closed and connection.closed
 
 
