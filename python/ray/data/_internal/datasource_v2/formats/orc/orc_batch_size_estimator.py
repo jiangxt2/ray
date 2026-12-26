@@ -1,4 +1,4 @@
-"""Estimate ORC batch sizes from file-level metadata.
+"""Estimate decoded ORC file sizes and initial batch sizes from metadata.
 
 This optimization depends on the undocumented ``ORCFile.reader`` attribute and
 its private ``pyarrow._orc.ORCReader.serialized_file_tail()`` method. If that
@@ -231,6 +231,66 @@ def _estimate_projected_size(
     return size or None
 
 
+def estimate_decoded_size(
+    reader: orc.ORCFile,
+    columns: Optional[List[str]] = None,
+    schema: Optional[pa.Schema] = None,
+    excluded_columns: Sequence[str] = (),
+) -> Optional[int]:
+    """Estimate Arrow bytes for the requested physical columns of an open file.
+
+    Both task grouping and initial batch sizing use the same footer checks.
+    Return None if any selected column cannot be sized from metadata.
+    """
+    get_tail = getattr(getattr(reader, "reader", None), "serialized_file_tail", None)
+    if not callable(get_tail):
+        logger.debug("ORC footer statistics: serialized_file_tail is unavailable")
+        return None
+    try:
+        if reader.writer_version == "ORIGINAL":
+            return None
+    except ValueError:
+        # Arrow can read files from writers newer than its version enum.
+        return None
+    physical_schema = reader.schema
+    projected = [
+        name
+        for name in (physical_schema.names if columns is None else columns)
+        if name not in excluded_columns
+    ]
+    if not projected:
+        return None
+    if schema is not None and any(
+        schema.get_field_index(name) < 0
+        or physical_schema.get_field_index(name) < 0
+        or schema.field(name).type != physical_schema.field(name).type
+        for name in projected
+    ):
+        return None
+    try:
+        data = get_tail()
+        if not isinstance(data, bytes):
+            return None
+        tail = _file_tail_message_type().FromString(data)
+    except (OSError, DecodeError, NotImplementedError, ValueError):
+        logger.debug("ORC file-tail statistics are unavailable")
+        return None
+    if not tail.HasField("footer"):
+        return None
+    footer = cast(_FileTailFields, tail).footer
+    rows = _optional_int(footer, "number_of_rows")
+    if rows != reader.nrows or not rows:
+        return None
+    # Collection value counts in the C++ writer are only updated
+    # when indexes are enabled. Other selected layouts remain usable.
+    return _estimate_projected_size(
+        footer,
+        physical_schema,
+        projected,
+        collection_counts_valid=reader.row_index_stride > 0,
+    )
+
+
 def estimate_batch_size(
     fragment: pds.FileFragment,
     columns: Optional[List[str]],
@@ -262,56 +322,16 @@ def estimate_batch_size(
     try:
         with fragment.filesystem.open_input_file(fragment.path) as source:
             reader = orc.ORCFile(source)
-            get_tail = getattr(
-                getattr(reader, "reader", None), "serialized_file_tail", None
-            )
-            if not callable(get_tail):
-                logger.debug("ORC batch sizing: serialized_file_tail is unavailable")
-                return None
-            if reader.writer_version == "ORIGINAL":
-                return None
-            physical_schema = reader.schema
-            projected = [
-                name
-                for name in (physical_schema.names if columns is None else columns)
-                if name not in excluded_columns
-            ]
-            if not projected:
-                return None
-            if schema is not None and any(
-                schema.get_field_index(name) < 0
-                or physical_schema.get_field_index(name) < 0
-                or schema.field(name).type != physical_schema.field(name).type
-                for name in projected
-            ):
-                return None
-            data = get_tail()
-            if not isinstance(data, bytes):
-                return None
-            tail = _file_tail_message_type().FromString(data)
-            if not tail.HasField("footer"):
-                return None
-            footer = cast(_FileTailFields, tail).footer
-            rows = _optional_int(footer, "number_of_rows")
-            if rows != reader.nrows or not rows:
-                return None
-            # Collection value counts in the C++ writer are only updated
-            # when indexes are enabled. Other selected layouts remain usable.
-            size = _estimate_projected_size(
-                footer,
-                physical_schema,
-                projected,
-                collection_counts_valid=reader.row_index_stride > 0,
-            )
+            size = estimate_decoded_size(reader, columns, schema, excluded_columns)
             if size is None:
                 return None
+            rows = reader.nrows
             return max(1, min(math.ceil(target_block_size / (size / rows)), rows))
     except (
         OSError,
         pa.ArrowInvalid,
         pa.ArrowNotImplementedError,
-        DecodeError,
         ValueError,
-    ) as e:
-        logger.debug("Failed to estimate ORC batch size from metadata: %s", e)
+    ):
+        logger.debug("Failed to estimate ORC batch size from metadata")
         return None

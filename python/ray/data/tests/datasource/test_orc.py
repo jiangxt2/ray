@@ -57,6 +57,63 @@ def test_zip_preserves_orc_file_order(
     ]
 
 
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+@pytest.mark.parametrize(
+    "body, target_mib",
+    [
+        pytest.param("x" * 24, 8, id="footer"),
+        pytest.param([1, None, 2], 9, id="nullable-list"),
+    ],
+)
+def test_read_orc_groups_compressed_files_by_decoded_size(
+    ray_start_regular_shared,
+    tmp_path,
+    restore_data_context,
+    datasource_v2,
+    body,
+    target_mib,
+):
+    # Each file decodes to just over half the target. Different file sizes
+    # exercise reuse of the only prefix sample for unsupported list statistics.
+    restore_data_context.target_max_block_size = target_mib * 1024 * 1024
+    restore_data_context.execution_options.preserve_order = True
+    tables = []
+    for i, rows in enumerate([140_000, 150_000, 160_000, 170_000]):
+        table = pa.table({"id": pa.repeat(i, rows), "body": pa.repeat(body, rows)})
+        orc.write_table(table, str(tmp_path / f"{i}.orc"), compression="zlib")
+        tables.append(table)
+    ds = ray.data.read_orc(str(tmp_path)).materialize()
+    (read_op,) = ds.get_stats_summary().operators_stats
+    assert read_op.task_rows is not None and read_op.task_rows.count == 2
+    assert (read_op.task_rows.min, read_op.task_rows.max) == (290_000, 330_000)
+    assert pa.concat_tables(ray.get(ds.to_arrow_refs())).equals(
+        pa.concat_tables(tables)
+    )
+
+
+@pytest.mark.parametrize("datasource_v2", [True], indirect=True)
+def test_read_orc_skips_only_the_failed_task(
+    ray_start_regular_shared, tmp_path, restore_data_context, datasource_v2
+):
+    restore_data_context.execution_options.preserve_order = True
+    for i in range(4):
+        _write_orc(str(tmp_path / f"{i}.orc"), pa.table({"id": [i]}))
+
+    # The truncated first file and 1.orc together fill the first bucket.
+    first = tmp_path / "0.orc"
+    restore_data_context.target_min_block_size = 1
+    restore_data_context.target_max_block_size = (tmp_path / "1.orc").stat().st_size
+    strict = ray.data.read_orc(str(tmp_path))
+    restore_data_context.max_errored_blocks = 1
+    tolerant = ray.data.read_orc(str(tmp_path))
+
+    # Fail after schema inference. The first task stops before reading 1.orc.
+    first.write_bytes(first.read_bytes()[:8])
+    assert tolerant.take_all() == [{"id": 2}, {"id": 3}]
+    with pytest.raises((OSError, pa.ArrowInvalid), match=r"0\.orc"):
+        strict.materialize()
+
+
 @pytest.mark.parametrize("explicit_type", [False, True])
 def test_read_orc_partition_conversion_error_includes_file_path(
     ray_start_regular_shared, tmp_path, monkeypatch, explicit_type

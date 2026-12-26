@@ -464,7 +464,7 @@ def test_metadata_failure_falls_back_and_closes_input(
         (
             sizing.__name__,
             logging.DEBUG,
-            "ORC batch sizing: serialized_file_tail is unavailable",
+            "ORC footer statistics: serialized_file_tail is unavailable",
         )
     ) == int(missing_interface)
     assert len(filesystem.files) == 1
